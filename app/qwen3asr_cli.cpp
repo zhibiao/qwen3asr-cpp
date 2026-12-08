@@ -36,10 +36,10 @@ struct CliOptions {
 
 void print_usage() {
     std::cout
-        << "qwen3-asr\n\n"
+        << "qwen3asr-cli\n\n"
         << "Usage:\n"
-        << "  qwen3-asr --encoder <encoder.gguf> --lm <lm.gguf>\n"
-        << "  qwen3-asr --encoder <encoder.gguf> --lm <lm.gguf> "
+        << "  qwen3asr-cli --encoder <encoder.gguf> --lm <lm.gguf>\n"
+        << "  qwen3asr-cli --encoder <encoder.gguf> --lm <lm.gguf> "
            "--audio <audio-file>\n"
         << "            [--device cpu|cuda|CUDA0]\n"
         << "            [--context <text>] [--language <name>]\n"
@@ -48,8 +48,8 @@ void print_usage() {
            "[--temperature <value>]\n"
         << "            [--top-k <count>] [--top-p <value>] "
            "[--seed <value>]\n"
-        << "  qwen3-asr --list-devices\n"
-        << "  qwen3-asr --help\n\n"
+        << "  qwen3asr-cli --list-devices\n"
+        << "  qwen3asr-cli --help\n\n"
         << "Without --audio, the command only loads and inspects the model.\n";
 }
 
@@ -310,10 +310,10 @@ int run(const std::vector<std::string> & arguments) {
         print_result(result);
         return 0;
     } catch (const qwen3_asr::Error & error) {
-        std::cerr << "qwen3-asr failed: " << error.what() << '\n';
+        std::cerr << "qwen3asr-cli failed: " << error.what() << '\n';
         return 5;
     } catch (const std::exception & error) {
-        std::cerr << "qwen3-asr argument error: " << error.what() << '\n';
+        std::cerr << "qwen3asr-cli argument error: " << error.what() << '\n';
         print_usage();
         return 2;
     }
@@ -372,7 +372,7 @@ int wmain(int argc, wchar_t ** argv) {
         }
         return run(arguments);
     } catch (const std::exception & error) {
-        std::cerr << "qwen3-asr argument error: " << error.what() << '\n';
+        std::cerr << "qwen3asr-cli argument error: " << error.what() << '\n';
         return 2;
     }
 }
@@ -385,7 +385,7 @@ int main(int argc, char ** argv) {
             std::vector<std::string>(argv, argv + argc)
         );
     } catch (const std::exception & error) {
-        std::cerr << "qwen3-asr argument error: " << error.what() << '\n';
+        std::cerr << "qwen3asr-cli argument error: " << error.what() << '\n';
         return 2;
     }
 }

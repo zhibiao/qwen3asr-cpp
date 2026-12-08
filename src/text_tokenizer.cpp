@@ -8,8 +8,8 @@
 #include <stdexcept>
 #include <utility>
 
-#include <uni-algo-1.2.0/norm.h>
-#include <uni-algo-1.2.0/prop.h>
+#include <uni_algo/norm.h>
+#include <uni_algo/prop.h>
 
 #include "errors.h"
 

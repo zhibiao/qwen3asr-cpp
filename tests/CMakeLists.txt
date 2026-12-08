@@ -7,6 +7,19 @@ add_executable(
     test_qwen3_lm.cpp
     test_sampler.cpp
 )
+
+set(
+    QWEN3ASR_TOKENIZER_MODEL_DIR
+    "${PROJECT_SOURCE_DIR}/models/Qwen3-ASR-0.6B"
+)
+if(NOT EXISTS "${QWEN3ASR_TOKENIZER_MODEL_DIR}/vocab.json" AND
+   EXISTS "${PROJECT_SOURCE_DIR}/models/Qwen3-ASR-1.7B/vocab.json")
+    set(
+        QWEN3ASR_TOKENIZER_MODEL_DIR
+        "${PROJECT_SOURCE_DIR}/models/Qwen3-ASR-1.7B"
+    )
+endif()
+
 qwen3_asr_configure_target(qwen3-asr-tests)
 target_include_directories(
     qwen3-asr-tests
@@ -34,26 +47,26 @@ set_tests_properties(
 add_test(
     NAME qwen3_asr.cli_load_split
     COMMAND
-        qwen3-asr
+        qwen3asr-cli
         --encoder
         "${PROJECT_SOURCE_DIR}/models/qwen3-asr-0.6b-encoder-bf16.gguf"
         --lm
         "${PROJECT_SOURCE_DIR}/models/qwen3-asr-0.6b-lm-bf16.gguf"
 )
 
-add_test(NAME qwen3_asr.cli_help COMMAND qwen3-asr --help)
+add_test(NAME qwen3_asr.cli_help COMMAND qwen3asr-cli --help)
 set_tests_properties(
     qwen3_asr.cli_help
     PROPERTIES
-        WORKING_DIRECTORY "$<TARGET_FILE_DIR:qwen3-asr>"
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:qwen3asr-cli>"
         TIMEOUT 30
 )
 
-add_test(NAME qwen3_asr.cli_list_devices COMMAND qwen3-asr --list-devices)
+add_test(NAME qwen3_asr.cli_list_devices COMMAND qwen3asr-cli --list-devices)
 set_tests_properties(
     qwen3_asr.cli_list_devices
     PROPERTIES
-        WORKING_DIRECTORY "$<TARGET_FILE_DIR:qwen3-asr>"
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:qwen3asr-cli>"
         TIMEOUT 30
 )
 
@@ -102,7 +115,7 @@ endif()
 set_tests_properties(
     qwen3_asr.cli_load_split
     PROPERTIES
-        WORKING_DIRECTORY "$<TARGET_FILE_DIR:qwen3-asr>"
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:qwen3asr-cli>"
         TIMEOUT 30
 )
 
@@ -261,7 +274,7 @@ target_include_directories(
 target_compile_definitions(
     qwen3-asr-tokenizer-tests
     PRIVATE
-        QWEN3ASR_MODEL_DIR="${PROJECT_SOURCE_DIR}/models/Qwen3-ASR-0.6B"
+        QWEN3ASR_MODEL_DIR="${QWEN3ASR_TOKENIZER_MODEL_DIR}"
         QWEN3ASR_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/testdata"
 )
 target_link_libraries(qwen3-asr-tokenizer-tests PRIVATE qwen3_asr_text)
@@ -288,7 +301,7 @@ target_include_directories(
 target_compile_definitions(
     qwen3-asr-prompt-tests
     PRIVATE
-        QWEN3ASR_MODEL_DIR="${PROJECT_SOURCE_DIR}/models/Qwen3-ASR-0.6B"
+        QWEN3ASR_MODEL_DIR="${QWEN3ASR_TOKENIZER_MODEL_DIR}"
         QWEN3ASR_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/testdata"
 )
 target_link_libraries(qwen3-asr-prompt-tests PRIVATE qwen3_asr_text)

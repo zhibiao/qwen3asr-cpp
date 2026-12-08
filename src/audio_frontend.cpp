@@ -1,7 +1,6 @@
 #include "audio_frontend.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <complex>
@@ -14,16 +13,285 @@
 #include <thread>
 #include <utility>
 
-#include <miniaudio.h>
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/error.h>
+#include <libavutil/log.h>
+#include <libavutil/opt.h>
+#include <libavutil/samplefmt.h>
+#include <libswresample/swresample.h>
+}
 
 #include "errors.h"
 
 namespace qwen3_asr {
 namespace {
 
-std::string miniaudio_error(ma_result result) {
-    const char * description = ma_result_description(result);
-    return description != nullptr ? description : "unknown miniaudio error";
+std::string path_utf8(const std::filesystem::path & path) {
+    const std::string value = path.u8string();
+    return value;
+}
+
+std::string av_error_string(int error) {
+    char buffer[AV_ERROR_MAX_STRING_SIZE] = {};
+    av_strerror(error, buffer, sizeof(buffer));
+    return buffer;
+}
+
+[[noreturn]] void throw_av_error(
+    ErrorCode code,
+    const std::string & operation,
+    int error
+) {
+    throw Error(code, operation + ": " + av_error_string(error));
+}
+
+struct DecodeState {
+    AVFormatContext * format = nullptr;
+    AVCodecContext * codec = nullptr;
+    SwrContext * resampler = nullptr;
+    AVPacket * packet = nullptr;
+    AVFrame * frame = nullptr;
+    AVChannelLayout resampler_layout{};
+    int sample_rate = 0;
+    int channels = 0;
+    int sample_format = AV_SAMPLE_FMT_NONE;
+    int output_sample_rate = 0;
+    int output_channels = 0;
+
+    ~DecodeState() {
+        av_channel_layout_uninit(&resampler_layout);
+        if (frame != nullptr) {
+            av_frame_free(&frame);
+        }
+        if (packet != nullptr) {
+            av_packet_free(&packet);
+        }
+        swr_free(&resampler);
+        if (codec != nullptr) {
+            avcodec_free_context(&codec);
+        }
+        if (format != nullptr) {
+            avformat_close_input(&format);
+        }
+    }
+};
+
+void initialize_resampler(
+    DecodeState & state,
+    const AVFrame & frame
+) {
+    const int sample_rate = frame.sample_rate > 0
+        ? frame.sample_rate
+        : state.codec->sample_rate;
+    const int channels = frame.ch_layout.nb_channels;
+    const int sample_format = frame.format;
+    if (sample_rate <= 0 || channels <= 0 ||
+        sample_format == AV_SAMPLE_FMT_NONE) {
+        throw Error(
+            ErrorCode::AudioLoadFailed,
+            "FFmpeg decoded an invalid audio frame"
+        );
+    }
+    if (state.resampler != nullptr &&
+        state.sample_rate == sample_rate &&
+        state.channels == channels &&
+        state.sample_format == sample_format) {
+        return;
+    }
+
+    swr_free(&state.resampler);
+    av_channel_layout_uninit(&state.resampler_layout);
+    if (frame.ch_layout.nb_channels > 0) {
+        const int result = av_channel_layout_copy(
+            &state.resampler_layout,
+            &frame.ch_layout
+        );
+        if (result < 0) {
+            throw_av_error(
+                ErrorCode::AudioLoadFailed,
+                "failed to copy FFmpeg channel layout",
+                result
+            );
+        }
+    } else {
+        av_channel_layout_default(&state.resampler_layout, channels);
+    }
+
+    AVChannelLayout output_layout{};
+    av_channel_layout_default(&output_layout, 1);
+    int result = swr_alloc_set_opts2(
+        &state.resampler,
+        &output_layout,
+        AV_SAMPLE_FMT_FLT,
+        kQwen3AsrSampleRate,
+        &state.resampler_layout,
+        static_cast<AVSampleFormat>(sample_format),
+        sample_rate,
+        0,
+        nullptr
+    );
+    state.output_channels = output_layout.nb_channels;
+    av_channel_layout_uninit(&output_layout);
+    if (result < 0 || state.resampler == nullptr) {
+        throw_av_error(
+            ErrorCode::AudioLoadFailed,
+            "failed to create FFmpeg audio converter",
+            result
+        );
+    }
+
+    if (av_opt_set_int(state.resampler, "filter_size", 64, 0) < 0 ||
+        av_opt_set_int(state.resampler, "phase_shift", 10, 0) < 0 ||
+        av_opt_set_int(state.resampler, "linear_interp", 0, 0) < 0 ||
+        av_opt_set_double(state.resampler, "cutoff", 0.97, 0) < 0 ||
+        av_opt_set_int(state.resampler, "exact_rational", 1, 0) < 0 ||
+        swr_init(state.resampler) < 0) {
+        throw Error(
+            ErrorCode::AudioLoadFailed,
+            "failed to configure FFmpeg audio converter"
+        );
+    }
+
+    state.sample_rate = sample_rate;
+    state.channels = channels;
+    state.sample_format = sample_format;
+    state.output_sample_rate = kQwen3AsrSampleRate;
+}
+
+void convert_frame(
+    DecodeState & state,
+    const AVFrame & frame,
+    std::vector<float> & samples
+) {
+    initialize_resampler(state, frame);
+    const int capacity = swr_get_out_samples(
+        state.resampler,
+        frame.nb_samples
+    );
+    if (capacity < 0) {
+        throw_av_error(
+            ErrorCode::AudioLoadFailed,
+            "failed to size FFmpeg audio conversion",
+            capacity
+        );
+    }
+
+    std::vector<float> converted(
+        static_cast<std::size_t>(capacity) *
+        static_cast<std::size_t>(state.output_channels)
+    );
+    std::uint8_t * output[1] = {
+        reinterpret_cast<std::uint8_t *>(converted.data())
+    };
+    std::vector<const std::uint8_t *> input(
+        static_cast<std::size_t>(state.channels),
+        nullptr
+    );
+    if (av_sample_fmt_is_planar(
+            static_cast<AVSampleFormat>(state.sample_format)
+        )) {
+        for (int channel = 0; channel < state.channels; ++channel) {
+            input[static_cast<std::size_t>(channel)] =
+                frame.extended_data[channel];
+        }
+    } else {
+        input[0] = frame.extended_data[0];
+    }
+
+    const int count = swr_convert(
+        state.resampler,
+        output,
+        capacity,
+        input.data(),
+        frame.nb_samples
+    );
+    if (count < 0) {
+        throw_av_error(
+            ErrorCode::AudioLoadFailed,
+            "failed to convert FFmpeg audio frame",
+            count
+        );
+    }
+    converted.resize(
+        static_cast<std::size_t>(count) *
+        static_cast<std::size_t>(state.output_channels)
+    );
+    samples.insert(samples.end(), converted.begin(), converted.end());
+}
+
+void drain_decoder(
+    DecodeState & state,
+    std::vector<float> & samples
+) {
+    while (true) {
+        const int result = avcodec_receive_frame(state.codec, state.frame);
+        if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
+            return;
+        }
+        if (result < 0) {
+            throw_av_error(
+                ErrorCode::AudioLoadFailed,
+                "failed to decode FFmpeg audio frame",
+                result
+            );
+        }
+
+        try {
+            convert_frame(state, *state.frame, samples);
+        } catch (...) {
+            av_frame_unref(state.frame);
+            throw;
+        }
+        av_frame_unref(state.frame);
+    }
+}
+
+void flush_resampler(
+    DecodeState & state,
+    std::vector<float> & samples
+) {
+    if (state.resampler == nullptr || state.output_channels <= 0) {
+        return;
+    }
+
+    while (true) {
+        const int capacity = swr_get_out_samples(state.resampler, 0);
+        if (capacity <= 0) {
+            return;
+        }
+        std::vector<float> converted(
+            static_cast<std::size_t>(capacity) *
+            static_cast<std::size_t>(state.output_channels)
+        );
+        std::uint8_t * output[1] = {
+            reinterpret_cast<std::uint8_t *>(converted.data())
+        };
+        const int count = swr_convert(
+            state.resampler,
+            output,
+            capacity,
+            nullptr,
+            0
+        );
+        if (count < 0) {
+            throw_av_error(
+                ErrorCode::AudioLoadFailed,
+                "failed to flush FFmpeg audio converter",
+                count
+            );
+        }
+        if (count == 0) {
+            return;
+        }
+        converted.resize(
+            static_cast<std::size_t>(count) *
+            static_cast<std::size_t>(state.output_channels)
+        );
+        samples.insert(samples.end(), converted.begin(), converted.end());
+    }
 }
 
 void validate_finite_samples(
@@ -203,105 +471,146 @@ AudioBuffer AudioLoader::load(const std::filesystem::path & path) {
         !std::filesystem::is_regular_file(path, filesystem_error)) {
         throw Error(
             ErrorCode::AudioLoadFailed,
-            "audio file does not exist: " + path.string()
+            "audio file does not exist: " + path_utf8(path)
         );
     }
 
-    ma_decoder_config config =
-        ma_decoder_config_init(ma_format_f32, 0, 0);
-    ma_decoder decoder{};
-
-#if defined(_WIN32)
-    ma_result result =
-        ma_decoder_init_file_w(path.c_str(), &config, &decoder);
-#else
-    result = ma_decoder_init_file(path.c_str(), &config, &decoder);
-#endif
-
-    if (result != MA_SUCCESS) {
-        throw Error(
+    DecodeState state;
+    av_log_set_level(AV_LOG_ERROR);
+    const std::string utf8_path = path_utf8(path);
+    int result = avformat_open_input(
+        &state.format,
+        utf8_path.c_str(),
+        nullptr,
+        nullptr
+    );
+    if (result < 0) {
+        throw_av_error(
             ErrorCode::UnsupportedAudioFormat,
-            "failed to open audio '" + path.string() + "': " +
-                miniaudio_error(result)
+            "failed to open audio '" + utf8_path + "'",
+            result
         );
     }
-    try {
-        ma_format format = ma_format_unknown;
-        ma_uint32 channels = 0;
-        ma_uint32 sample_rate = 0;
-        std::array<ma_channel, MA_MAX_CHANNELS> channel_map{};
-
-        result = ma_decoder_get_data_format(
-            &decoder,
-            &format,
-            &channels,
-            &sample_rate,
-            channel_map.data(),
-            channel_map.size()
+    result = avformat_find_stream_info(state.format, nullptr);
+    if (result < 0) {
+        throw_av_error(
+            ErrorCode::UnsupportedAudioFormat,
+            "failed to inspect audio '" + utf8_path + "'",
+            result
         );
-        if (result != MA_SUCCESS) {
-            throw Error(
+    }
+
+    const AVCodec * decoder = nullptr;
+    const int stream_index = av_find_best_stream(
+        state.format,
+        AVMEDIA_TYPE_AUDIO,
+        -1,
+        -1,
+        &decoder,
+        0
+    );
+    if (stream_index < 0) {
+        throw_av_error(
+            ErrorCode::UnsupportedAudioFormat,
+            "audio stream not found in '" + utf8_path + "'",
+            stream_index
+        );
+    }
+
+    AVStream * stream = state.format->streams[stream_index];
+    state.codec = avcodec_alloc_context3(decoder);
+    if (state.codec == nullptr) {
+        throw Error(
+            ErrorCode::AudioLoadFailed,
+            "failed to allocate FFmpeg audio decoder"
+        );
+    }
+    result = avcodec_parameters_to_context(
+        state.codec,
+        stream->codecpar
+    );
+    if (result < 0) {
+        throw_av_error(
+            ErrorCode::AudioLoadFailed,
+            "failed to configure FFmpeg audio decoder",
+            result
+        );
+    }
+    result = avcodec_open2(state.codec, decoder, nullptr);
+    if (result < 0) {
+        throw_av_error(
+            ErrorCode::AudioLoadFailed,
+            "failed to open FFmpeg audio decoder",
+            result
+        );
+    }
+
+    state.packet = av_packet_alloc();
+    state.frame = av_frame_alloc();
+    if (state.packet == nullptr || state.frame == nullptr) {
+        throw Error(
+            ErrorCode::AudioLoadFailed,
+            "failed to allocate FFmpeg decode buffers"
+        );
+    }
+
+    std::vector<float> samples;
+    while (true) {
+        result = av_read_frame(state.format, state.packet);
+        if (result == AVERROR_EOF) {
+            break;
+        }
+        if (result < 0) {
+            throw_av_error(
                 ErrorCode::AudioLoadFailed,
-                "failed to query decoded audio format: " +
-                    miniaudio_error(result)
+                "failed to read audio packet",
+                result
             );
         }
-
-        if (format != ma_format_f32 || channels == 0 || sample_rate == 0) {
-            throw Error(
-                ErrorCode::UnsupportedAudioFormat,
-                "decoder did not produce mono/stereo float32 PCM"
-            );
+        if (state.packet->stream_index != stream_index) {
+            av_packet_unref(state.packet);
+            continue;
         }
 
-        constexpr ma_uint64 kFramesPerRead = 4096;
-        std::vector<float> read_buffer(
-            static_cast<std::size_t>(kFramesPerRead) * channels
-        );
-        AudioBuffer audio;
-        audio.sample_rate = static_cast<std::uint32_t>(sample_rate);
-        audio.channels = static_cast<std::uint32_t>(channels);
-
-        while (true) {
-            ma_uint64 frames_read = 0;
-            result = ma_decoder_read_pcm_frames(
-                &decoder,
-                read_buffer.data(),
-                kFramesPerRead,
-                &frames_read
-            );
-
-            if (result == MA_AT_END) {
-                break;
-            }
-            if (result != MA_SUCCESS) {
-                throw Error(
-                    ErrorCode::AudioLoadFailed,
-                    "failed while decoding audio: " +
-                        miniaudio_error(result)
-                );
-            }
-            if (frames_read == 0) {
-                break;
-            }
-
-            const std::size_t sample_count =
-                static_cast<std::size_t>(frames_read) * channels;
-            audio.samples.insert(
-                audio.samples.end(),
-                read_buffer.begin(),
-                read_buffer.begin() +
-                    static_cast<std::ptrdiff_t>(sample_count)
+        result = avcodec_send_packet(state.codec, state.packet);
+        av_packet_unref(state.packet);
+        if (result < 0) {
+            throw_av_error(
+                ErrorCode::AudioLoadFailed,
+                "failed to submit audio packet",
+                result
             );
         }
-
-        validate_finite_samples(audio.samples, "decoded audio");
-        ma_decoder_uninit(&decoder);
-        return audio;
-    } catch (...) {
-        ma_decoder_uninit(&decoder);
-        throw;
+        drain_decoder(state, samples);
     }
+
+    result = avcodec_send_packet(state.codec, nullptr);
+    if (result < 0 && result != AVERROR_EOF) {
+        throw_av_error(
+            ErrorCode::AudioLoadFailed,
+            "failed to flush FFmpeg audio decoder",
+            result
+        );
+    }
+    drain_decoder(state, samples);
+    flush_resampler(state, samples);
+    if (state.output_sample_rate <= 0 ||
+        state.output_channels <= 0 ||
+        samples.empty()) {
+        throw Error(
+            ErrorCode::AudioLoadFailed,
+            "FFmpeg decoded no audio samples: " + utf8_path
+        );
+    }
+
+    validate_finite_samples(samples, "decoded audio");
+    AudioBuffer audio;
+    audio.sample_rate =
+        static_cast<std::uint32_t>(state.output_sample_rate);
+    audio.channels =
+        static_cast<std::uint32_t>(state.output_channels);
+    audio.samples = std::move(samples);
+    return audio;
 }
 
 MonoAudio AudioProcessor::downmix_to_mono(const AudioBuffer & audio) {

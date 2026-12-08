@@ -41,6 +41,12 @@ set(
     CACHE PATH
     "Directory containing golden test fixtures"
 )
+set(
+    QWEN3ASR_VCPKG_ROOT
+    ""
+    CACHE PATH
+    "vcpkg root; auto-detected when empty"
+)
 
 set(BUILD_SHARED_LIBS ON CACHE BOOL "Build shared libraries")
 
@@ -97,29 +103,101 @@ if(POLICY CMP0194)
     cmake_policy(SET CMP0194 NEW)
 endif()
 
+set(QWEN3ASR_GGML_VENDOR_DIR "${PROJECT_SOURCE_DIR}/vendor/ggml-0.29.0")
+if(NOT EXISTS "${QWEN3ASR_GGML_VENDOR_DIR}")
+    set(
+        QWEN3ASR_GGML_ARCHIVE
+        "${PROJECT_SOURCE_DIR}/vendor/ggml-0.29.0.tar.gz"
+    )
+    if(NOT EXISTS "${QWEN3ASR_GGML_ARCHIVE}")
+        message(FATAL_ERROR "Missing vendor archive: ${QWEN3ASR_GGML_ARCHIVE}")
+    endif()
+    message(STATUS "Extracting ggml-0.29.0.tar.gz")
+    file(
+        ARCHIVE_EXTRACT
+        INPUT "${QWEN3ASR_GGML_ARCHIVE}"
+        DESTINATION "${PROJECT_SOURCE_DIR}/vendor"
+    )
+endif()
+
 add_subdirectory(vendor/ggml-0.29.0)
 
-add_library(
-    qwen3_asr_miniaudio
-    STATIC
-    "${PROJECT_SOURCE_DIR}/vendor/miniaudio-0.11.26/miniaudio.c"
-)
-target_include_directories(
-    qwen3_asr_miniaudio
-    PUBLIC
-        "${PROJECT_SOURCE_DIR}/vendor/miniaudio-0.11.26"
-)
-target_compile_definitions(
-    qwen3_asr_miniaudio
-    PRIVATE
-        MA_NO_DEVICE_IO
-)
-set_target_properties(
-    qwen3_asr_miniaudio
-    PROPERTIES
-        C_STANDARD 99
-        C_STANDARD_REQUIRED YES
-)
+if(NOT DEFINED VCPKG_TARGET_TRIPLET)
+    if(WIN32)
+        set(qwen3_asr_vcpkg_triplet "x64-windows")
+    elseif(APPLE)
+        set(qwen3_asr_vcpkg_triplet "x64-osx")
+    else()
+        set(qwen3_asr_vcpkg_triplet "x64-linux")
+    endif()
+
+    if(QWEN3ASR_VCPKG_ROOT AND
+       NOT EXISTS
+           "${QWEN3ASR_VCPKG_ROOT}/installed/${qwen3_asr_vcpkg_triplet}/share/ffmpeg")
+        set(QWEN3ASR_VCPKG_ROOT "" CACHE PATH "" FORCE)
+    endif()
+    if(NOT QWEN3ASR_VCPKG_ROOT)
+        foreach(vcpkg_candidate
+                "$ENV{VCPKG_ROOT}"
+                "D:/Tools/vcpkg"
+                "C:/vcpkg"
+                "$ENV{USERPROFILE}/vcpkg"
+                "$ENV{HOME}/vcpkg")
+            if(vcpkg_candidate AND
+               EXISTS "${vcpkg_candidate}/scripts/buildsystems/vcpkg.cmake" AND
+               EXISTS
+                   "${vcpkg_candidate}/installed/${qwen3_asr_vcpkg_triplet}/share/ffmpeg")
+                set(QWEN3ASR_VCPKG_ROOT "${vcpkg_candidate}" CACHE PATH "" FORCE)
+                break()
+            endif()
+        endforeach()
+    endif()
+
+    if(QWEN3ASR_VCPKG_ROOT)
+        set(
+            vcpkg_installed_dir
+            "${QWEN3ASR_VCPKG_ROOT}/installed/${qwen3_asr_vcpkg_triplet}"
+        )
+        list(PREPEND CMAKE_PREFIX_PATH "${vcpkg_installed_dir}")
+        list(PREPEND CMAKE_LIBRARY_PATH "${vcpkg_installed_dir}/lib")
+        list(PREPEND CMAKE_INCLUDE_PATH "${vcpkg_installed_dir}/include")
+        list(PREPEND CMAKE_MODULE_PATH "${vcpkg_installed_dir}/share/ffmpeg")
+        set(QWEN3ASR_MANUAL_VCPKG_APPLOCAL ON)
+        if(WIN32)
+            file(
+                GLOB QWEN3ASR_VCPKG_RUNTIME_DLLS
+                "${vcpkg_installed_dir}/bin/avcodec*.dll"
+                "${vcpkg_installed_dir}/bin/avformat*.dll"
+                "${vcpkg_installed_dir}/bin/avutil*.dll"
+                "${vcpkg_installed_dir}/bin/swresample*.dll"
+            )
+        endif()
+    endif()
+endif()
+
+find_package(FFMPEG REQUIRED)
+find_package(nlohmann_json CONFIG REQUIRED)
+find_package(uni-algo CONFIG REQUIRED)
+
+function(qwen3_asr_copy_vcpkg_runtime target)
+    if(NOT QWEN3ASR_MANUAL_VCPKG_APPLOCAL OR
+       NOT QWEN3ASR_VCPKG_RUNTIME_DLLS)
+        return()
+    endif()
+    get_target_property(target_type ${target} TYPE)
+    if(target_type STREQUAL "EXECUTABLE" OR
+       target_type STREQUAL "SHARED_LIBRARY")
+        add_custom_command(
+            TARGET ${target}
+            POST_BUILD
+            COMMAND
+                "${CMAKE_COMMAND}" -E copy_if_different
+                ${QWEN3ASR_VCPKG_RUNTIME_DLLS}
+                "$<TARGET_FILE_DIR:${target}>"
+            VERBATIM
+        )
+    endif()
+endfunction()
 
 function(qwen3_asr_configure_target target)
     target_compile_features(${target} PUBLIC cxx_std_17)
@@ -127,8 +205,6 @@ function(qwen3_asr_configure_target target)
         ${target}
         PUBLIC
             "${PROJECT_SOURCE_DIR}/src"
-        PRIVATE
-            "${PROJECT_SOURCE_DIR}/vendor"
     )
     target_compile_definitions(
         ${target}
@@ -152,6 +228,20 @@ function(qwen3_asr_configure_target target)
                 -Wpedantic
         )
     endif()
+    target_link_libraries(
+        ${target}
+        PRIVATE
+            nlohmann_json::nlohmann_json
+            uni-algo::uni-algo
+    )
+    qwen3_asr_copy_vcpkg_runtime(${target})
+    if(UNIX AND FFMPEG_LIBRARY_DIRS)
+        set_property(
+            TARGET ${target}
+            APPEND
+            PROPERTY BUILD_RPATH ${FFMPEG_LIBRARY_DIRS}
+        )
+    endif()
 endfunction()
 
 add_library(
@@ -160,7 +250,19 @@ add_library(
     "${PROJECT_SOURCE_DIR}/src/audio_frontend.cpp"
 )
 qwen3_asr_configure_target(qwen3_asr_audio)
-target_link_libraries(qwen3_asr_audio PRIVATE qwen3_asr_miniaudio)
+target_include_directories(
+    qwen3_asr_audio
+    SYSTEM PRIVATE
+        ${FFMPEG_INCLUDE_DIRS}
+)
+target_link_libraries(
+    qwen3_asr_audio
+    PUBLIC
+        ${FFMPEG_libavformat_LIBRARY}
+        ${FFMPEG_libavcodec_LIBRARY}
+        ${FFMPEG_libavutil_LIBRARY}
+        ${FFMPEG_libswresample_LIBRARY}
+)
 
 add_library(
     qwen3_asr_text
@@ -194,11 +296,6 @@ add_library(
     "${PROJECT_SOURCE_DIR}/src/sampler.cpp"
 )
 qwen3_asr_configure_target(qwen3_asr_core)
-target_include_directories(
-    qwen3_asr_core
-    PRIVATE
-        "${PROJECT_SOURCE_DIR}/vendor/ggml-0.29.0/include"
-)
 target_link_libraries(
     qwen3_asr_core
     PUBLIC
@@ -214,11 +311,11 @@ set_target_properties(
 )
 
 add_executable(
-    qwen3-asr
-    "${PROJECT_SOURCE_DIR}/app/qwen3_asr_cli.cpp"
+    qwen3asr-cli
+    "${PROJECT_SOURCE_DIR}/app/qwen3asr_cli.cpp"
 )
-qwen3_asr_configure_target(qwen3-asr)
-target_link_libraries(qwen3-asr PRIVATE qwen3_asr_core)
+qwen3_asr_configure_target(qwen3asr-cli)
+target_link_libraries(qwen3asr-cli PRIVATE qwen3_asr_core)
 
 include(CTest)
 if(BUILD_TESTING)

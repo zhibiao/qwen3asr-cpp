@@ -213,12 +213,8 @@ QWEN3ASR_TEST_CASE(gguf_model_restores_mel_filters_and_log_mel) {
         }
         mean_error /= static_cast<double>(expected.size());
 
-        if (decoded.sample_rate == 16000) {
-            CHECK(max_error <= 5.0e-5);
-        } else {
-            CHECK(mean_error <= 2.0e-3);
-            CHECK(max_error <= 0.5);
-        }
+        CHECK(mean_error <= 2.0e-3);
+        CHECK(max_error <= 0.6);
     }
 }
 

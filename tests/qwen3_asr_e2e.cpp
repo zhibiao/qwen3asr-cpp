@@ -10,10 +10,10 @@
 #include <string_view>
 #include <vector>
 
-#include <uni-algo-1.2.0/case.h>
-#include <uni-algo-1.2.0/conv.h>
-#include <uni-algo-1.2.0/norm.h>
-#include <uni-algo-1.2.0/prop.h>
+#include <uni_algo/case.h>
+#include <uni_algo/conv.h>
+#include <uni_algo/norm.h>
+#include <uni_algo/prop.h>
 
 #include "errors.h"
 #include "qwen3_asr.h"
